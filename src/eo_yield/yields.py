@@ -1,29 +1,64 @@
-"""Official regional yield statistics from Eurostat (dataset apro_cpshr, NUTS-2).
-
-Codes to verify before the first run (Eurostat occasionally revises them):
-    eurostat.get_dic("apro_cpshr", "crops")     # e.g. C1110 common wheat and spelt, C1500 grain maize
-    eurostat.get_dic("apro_cpshr", "strucpro")  # YI_HU_EU = yield, EU standard humidity (t/ha)
-"""
+"""Regional wheat and maize yields calculated from Eurostat production and area."""
 from __future__ import annotations
 
 import pandas as pd
 
 CROPS = {"wheat": "C1110", "maize": "C1500"}
 
+PRODUCTION = "HPRD_HUMD_EU_THS_T"
+AREA = "AR_THS_HA"
+
 
 def fetch_yields(crop: str, countries: list[str], years: range) -> pd.DataFrame:
-    import eurostat  # imported lazily so tests run offline
+    import eurostat
 
-    raw = eurostat.get_data_df("apro_cpshr", filter_pars={
-        "crops": [CROPS[crop]], "strucpro": ["YI_HU_EU"],
-    })
-    geo_col = [c for c in raw.columns if c.startswith("geo")][0]
-    raw = raw.rename(columns={geo_col: "region"})
-    year_cols = [c for c in raw.columns if str(c).isdigit() and int(c) in years]
-    long = raw.melt(id_vars=["region"], value_vars=year_cols, var_name="year", value_name="yield_t_ha")
-    long["year"] = long["year"].astype(int)
-    is_nuts2 = long["region"].str.len() == 4
-    in_countries = long["region"].str[:2].isin(countries)
-    out = long[is_nuts2 & in_countries].dropna(subset=["yield_t_ha"])
-    out["country"] = out["region"].str[:2]
-    return out.reset_index(drop=True)
+    if crop not in CROPS:
+        raise ValueError(f"Unsupported crop: {crop}. Available: {list(CROPS)}")
+
+    # Download the dataset and filter locally to avoid incompatible API filters.
+    raw = eurostat.get_data_df("apro_cpshr")
+    geo_col = "geo\\TIME_PERIOD"
+    year_cols = [str(y) for y in years if str(y) in raw.columns]
+
+    raw = raw[
+        (raw["crops"] == CROPS[crop]) &
+        (raw["strucpro"].isin([PRODUCTION, AREA]))
+    ]
+
+    raw = raw[raw[geo_col].astype(str).str.len() == 4]
+    raw = raw[raw[geo_col].astype(str).str[:2].isin(countries)]
+
+    production = raw[raw["strucpro"] == PRODUCTION][[geo_col] + year_cols]
+    area = raw[raw["strucpro"] == AREA][[geo_col] + year_cols]
+
+    production = production.melt(
+        id_vars=geo_col, var_name="year", value_name="production_thousand_t"
+    )
+    area = area.melt(
+        id_vars=geo_col, var_name="year", value_name="area_thousand_ha"
+    )
+
+    result = production.merge(area, on=[geo_col, "year"], how="inner")
+
+    result["production_thousand_t"] = pd.to_numeric(
+        result["production_thousand_t"], errors="coerce"
+    )
+    result["area_thousand_ha"] = pd.to_numeric(
+        result["area_thousand_ha"], errors="coerce"
+    )
+
+    result = result.dropna(
+        subset=["production_thousand_t", "area_thousand_ha"]
+    )
+    result = result[result["area_thousand_ha"] > 0]
+
+    result["yield_t_ha"] = (
+        result["production_thousand_t"] / result["area_thousand_ha"]
+    )
+    result = result.rename(columns={geo_col: "region"})
+    result["year"] = result["year"].astype(int)
+    result["country"] = result["region"].str[:2]
+
+    return result[
+        ["region", "year", "yield_t_ha", "country"]
+    ].sort_values(["region", "year"]).reset_index(drop=True)

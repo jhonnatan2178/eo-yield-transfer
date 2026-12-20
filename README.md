@@ -2,7 +2,26 @@
 
 Regional crop yield forecasting from Sentinel-2 vegetation time series and weather data, built around one question: **how well does a yield model hold up when it is moved to a region, year or country it has not seen?**
 
-The pipeline takes cloud-masked, cropland-masked dekadal NDVI from openEO on the Copernicus Data Space Ecosystem, daily weather and Eurostat NUTS-2 yield statistics. It forecasts winter wheat (or grain maize) yield at a chosen in-season issue date and evaluates every model under five validation schemes.
+The pipeline takes cloud-masked, cropland-masked dekadal NDVI from openEO on the Copernicus Data Space Ecosystem, daily weather (NASA POWER) and Eurostat NUTS-2 production and area statistics (yield = production ÷ area). It forecasts winter wheat yield at a chosen in-season issue date and evaluates every model under five validation schemes.
+
+## Results: winter wheat, Belgium + Netherlands (22 NUTS-2 regions, 2017–2024, 172 region-years, issue date 1 July)
+
+Skill of the random forest relative to a linear trend baseline (1 − RMSE_model / RMSE_trend; positive = better than the trend):
+
+| Features | Hindcast | LORYO | BE→NL | NL→BE |
+|---|---|---|---|---|
+| Weather only | +8.8% | +1.6% | −44% | +4% |
+| NDVI only | +2.3% | −12% | −11% | 0% |
+| Weather + NDVI | +5.0% | −3% | −7% | +15% |
+
+No configuration beats the trend by more than the bootstrap uncertainty (about ±0.2 t/ha RMSE). Errors are 1.2–1.4 t/ha (15–17% of mean yield).
+
+1. **Apparent spatial skill is leakage.** Under leave-one-region-out the random forest looks 15.5% better than the trend; under spatio-temporal blocking (LORYO) the gain disappears. Shared-year weather leaks between neighbouring regions.
+2. **Cropland-wide NDVI is a poor proxy for wheat.** The seasonal NDVI integral correlates *negatively* with wheat yield (r = −0.41): the cropland mask mixes wheat with grassland, potatoes, sugar beet and maize, which are greener in the wet years that hurt wheat. Removing NDVI improves temporal skill.
+3. **Weather carries the signal, but it is country-specific.** Precipitation (r = −0.45) and radiation (r = +0.39) are the strongest single predictors, yet weather relationships learned in Belgium fail in the Netherlands (−44%).
+4. **Lead time.** Moving the issue date from 1 June to 1 July improves hindcast skill (+0.7% → +5%) and the honest LORYO score (−14% → −3%).
+
+**Next:** wheat-only NDVI from the yearly parcel registers (Netherlands BRP via PDOK; Flanders and Wallonia agricultural parcels). Wheat rotates fields every year, so a static crop map is not enough.
 
 ## Quick start (synthetic data, no downloads)
 
@@ -12,7 +31,22 @@ pytest
 python -m eo_yield.run_experiment --demo --out outputs/demo
 ```
 
-The demo uses a synthetic table (`eo_yield/synthetic.py`) built to behave like real data: a technology trend, weather shocks shared within a country and year, and a different NDVI response per country. It is there to test the pipeline. **Its numbers are not results.**
+The demo uses a synthetic table (`eo_yield/synthetic.py`) built to behave like real data. It is there to test the pipeline. **Its numbers are not results.**
+
+## Running on real data
+
+```bash
+pip install -e ".[data,dev]"
+python -m eo_yield.prepare regions --countries BE NL
+python -m eo_yield.prepare yields  --crop wheat --countries BE NL --years 2017 2024
+python -m eo_yield.prepare weather --years 2017 2024
+python -m eo_yield.prepare ndvi    --years 2019          # one year first: check format and credit use
+python -m eo_yield.prepare ndvi    --years 2017 2018 2020 2021 2022 2023 2024
+python -m eo_yield.prepare table   --crop wheat --issue 07-01
+python -m eo_yield.run_experiment --table data/wheat_table_0701.csv --out outputs/wheat_0701
+```
+
+The NDVI step needs a free Copernicus Data Space Ecosystem account (browser login on first use).
 
 ## Validation schemes
 
@@ -24,30 +58,23 @@ The demo uses a synthetic table (`eo_yield/synthetic.py`) built to behave like r
 | `loryo` | other regions **and** other years | region r, year t | spatio-temporal blocking; the honest number |
 | `transfer` | country A | country B | cross-country transferability |
 
-Every model predicts the yield anomaly from a linear technology trend fitted on the training fold only, then adds the trend back. Each model is scored against that trend baseline (`skill_vs_trend` = 1 − RMSE_model / RMSE_trend). RMSE carries a 95% bootstrap interval that resamples whole regions, so spatial correlation does not shrink it. Models so far: trend baseline, ridge regression, random forest.
-
-## Running on real data
-
-1. **Regions:** NUTS-2 polygons from Eurostat GISCO (NUTS 2021, EPSG:4326). Start with Belgium and the Netherlands, then add northern France and western Germany for the transfer tests.
-2. **Yields:** `eo_yield.yields.fetch_yields("wheat", ["BE", "NL"], range(2017, 2025))`. Check the crop and indicator codes first (see the module docstring).
-3. **Weather:** `eo_yield.weather.fetch_regions(centroids, "20170101", "20241231")` uses NASA POWER at region centroids. Upgrade to AgERA5 through openEO, averaged over cropland (`extract_openeo.check_weather_collection`).
-4. **NDVI:** `python -m eo_yield.extract_openeo --regions data/nuts2_be_nl.geojson --start 2019-03-01 --end 2019-08-01 --out data/ndvi_2019.csv`, one season per job. Run one country and one season first to check credit use.
-5. **Table:** `eo_yield.features.build_table(yields, ndvi, weather, issue_mmdd="06-01")`, saved as CSV.
-6. **Experiment:** `python -m eo_yield.run_experiment --table data/wheat_table.csv --out outputs/wheat_0601`
-7. **Lead time:** repeat steps 5–6 with issue dates 05-01, 06-01 and 07-01. Plot RMSE against lead time for each scheme.
+Every model predicts the yield anomaly from a linear technology trend fitted on the training fold only. RMSE carries a 95% bootstrap interval that resamples whole regions. Models: trend baseline, ridge regression, random forest.
 
 ## To do
 
-- [ ] Real-data run for winter wheat, Belgium and the Netherlands, 2017–2024
-- [ ] Lead-time curve (May, June, July issue dates)
-- [ ] Add a gradient-boosting model and a hybrid model that uses WOFOST outputs ([wofost-lai-enkf](https://github.com/jhonnatan2178/wofost-lai-enkf)) as features
-- [ ] Swap NDVI for fAPAR or LAI, and compare with the Copernicus Dry Matter Productivity product
-- [ ] Pin the environment (`pip freeze > requirements-lock.txt`) and add CI (GitHub Actions running `pytest`)
+- [x] Real-data run for winter wheat, Belgium and the Netherlands, 2017–2024
+- [x] Lead time: 1 June vs 1 July issue dates
+- [x] Feature ablation: weather only, NDVI only, both
+- [ ] Wheat-only NDVI from yearly parcel registers
+- [ ] Gradient boosting and a hybrid model using WOFOST outputs ([wofost-lai-enkf](https://github.com/jhonnatan2178/wofost-lai-enkf))
+- [ ] fAPAR or LAI instead of NDVI; compare with Copernicus Dry Matter Productivity
+- [ ] Pinned environment and CI (GitHub Actions running `pytest`)
 
 ## Structure
 
 ```
-src/eo_yield/extract_openeo.py  openEO process graph: S2 L2A -> SCL + WorldCover masks -> dekadal NDVI -> NUTS-2 means
+src/eo_yield/prepare.py         step-by-step real-data build: regions, yields, weather, NDVI, feature table
+src/eo_yield/extract_openeo.py  openEO: S2 L2A -> SCL + WorldCover masks -> dekadal NDVI -> NUTS-2 means
 src/eo_yield/weather.py         NASA POWER daily weather per region
 src/eo_yield/yields.py          Eurostat apro_cpshr regional yields
 src/eo_yield/features.py        season features cut at a forecast issue date
